@@ -26,5 +26,12 @@ A <a href="https://luau.org/">Luau</a> runtime, similar to <a href="https://lune
 ## Roadmap
 For more information on the future of zune, check out the milestones
 
+## Notice
+This version of zune is made specifically for Kinemium Engine, the roblox-inspired game engine, This fork supports
+- Android
+- iOS
+- WASM
+- FFI improvements
+
 ## Contributing
 Read [CONTRIBUTING.md](https://github.com/Scythe-Technology/zune/blob/master/CONTRIBUTING.md).
