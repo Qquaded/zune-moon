@@ -35,7 +35,8 @@ const cpu_endian = builtin.cpu.arch.endian();
 const Hash = std.crypto.hash.sha3.Sha3_256;
 
 threadlocal var TAGGED_FFI_POINTERS: std.StringArrayHashMapUnmanaged(bool) = undefined;
-threadlocal var CACHED_C_COMPILATON: std.StringHashMapUnmanaged(*CallableFunction) = undefined;
+threadlocal var CACHED_C_COMPILATON: std.AutoHashMapUnmanaged(u64, *CallableFunction) = undefined;
+threadlocal var CACHED_FFI_TABLE_REF: i32 = -2;
 
 pub const DataType = struct {
     size: usize,
@@ -567,6 +568,9 @@ pub const LuaPointer = struct {
                             var bytes: [@sizeOf(usize)]u8 = @bitCast(@as(usize, @intFromPtr(lptr.ptr)));
                             @memcpy(mem[0..@sizeOf(usize)], &bytes);
                         },
+                        .Nil => {
+                            @memset(mem[0..@sizeOf(usize)], 0);
+                        },
                         else => return error.InvalidArgType,
                     },
                     else => @compileError("Unsupported type"),
@@ -781,21 +785,18 @@ const CompiledSymbol = struct {
 };
 
 const CallableFunction = struct {
-    pointers: ?[]*allowzero anyopaque,
+    pointer_count: usize,
     references: usize,
     sym: CompiledSymbol,
 
-    hash: ?[]const u8,
+    hash_key: ?u64,
 
     pub fn deinit(self: *CallableFunction) void {
         const allocator = Zune.DEFAULT_ALLOCATOR;
         self.sym.free(allocator);
-        if (self.hash) |hash| {
-            _ = CACHED_C_COMPILATON.fetchRemove(hash);
-            allocator.free(hash);
+        if (self.hash_key) |key| {
+            _ = CACHED_C_COMPILATON.remove(key);
         }
-        if (self.pointers) |ptrs|
-            allocator.free(ptrs);
         allocator.destroy(self);
     }
 
@@ -829,50 +830,30 @@ const std_symbols = struct {
     }
 };
 
-fn hashFunctionSignature(out: *[Hash.digest_length]u8, returns: DataType, args: []const DataType) void {
-    const size_len = @sizeOf(usize) + 5;
-    var buffer: [size_len]u8 = undefined;
+fn hashFunctionSignature(returns: DataType, args: []const DataType) u64 {
+    var hasher = std.hash.Wyhash.init(0);
 
-    var hash = Hash.init(.{});
-
-    switch (returns.kind) {
-        inline else => |_, T| std.mem.writeInt(u8, buffer[0..1], @intFromEnum(T), .little),
-    }
-    if (returns.kind == .pointer)
-        std.mem.writeInt(u32, buffer[1..5], returns.kind.pointer.tag, .little)
-    else
-        std.mem.writeInt(u32, buffer[1..5], 0, .little);
-    std.mem.writeInt(usize, buffer[5..size_len], returns.size, .little);
-    hash.update(&buffer);
-
-    switch (returns.kind) {
-        .@"struct" => |info| {
-            hash.update(&info.fields);
-            hash.update(&[_]u8{info.field_len});
-        },
-        else => {},
+    const ret_tag: u32 = if (returns.kind == .pointer) returns.kind.pointer.tag else 0;
+    hasher.update(std.mem.asBytes(&@intFromEnum(returns.kind)));
+    hasher.update(std.mem.asBytes(&ret_tag));
+    hasher.update(std.mem.asBytes(&returns.size));
+    if (returns.kind == .@"struct") {
+        hasher.update(&returns.kind.@"struct".fields);
+        hasher.update(std.mem.asBytes(&returns.kind.@"struct".field_len));
     }
 
     for (args) |arg| {
-        switch (arg.kind) {
-            inline else => |_, T| std.mem.writeInt(u8, buffer[0..1], @intFromEnum(T), .little),
-        }
-        if (arg.kind == .pointer)
-            std.mem.writeInt(u32, buffer[1..5], arg.kind.pointer.tag, .little)
-        else
-            std.mem.writeInt(u32, buffer[1..5], 0, .little);
-        std.mem.writeInt(usize, buffer[5..size_len], arg.size, .little);
-        hash.update(&buffer);
-
-        switch (arg.kind) {
-            .@"struct" => |info| {
-                hash.update(&info.fields);
-                hash.update(&[_]u8{info.field_len});
-            },
-            else => {},
+        const arg_tag: u32 = if (arg.kind == .pointer) arg.kind.pointer.tag else 0;
+        hasher.update(std.mem.asBytes(&@intFromEnum(arg.kind)));
+        hasher.update(std.mem.asBytes(&arg_tag));
+        hasher.update(std.mem.asBytes(&arg.size));
+        if (arg.kind == .@"struct") {
+            hasher.update(&arg.kind.@"struct".fields);
+            hasher.update(std.mem.asBytes(&arg.kind.@"struct".field_len));
         }
     }
-    hash.final(out);
+
+    return hasher.final();
 }
 
 fn compileCallableFunction(returns: DataType, args: []const DataType) !CallableFunction {
@@ -896,14 +877,6 @@ fn compileCallableFunction(returns: DataType, args: []const DataType) !CallableF
 
     const pointer_count = try dynamicLoadImport(writer, state, returns, args);
 
-    const pointers: ?[]*allowzero anyopaque = if (pointer_count > 0) try allocator.alloc(*allowzero anyopaque, pointer_count) else null;
-    errdefer if (pointers) |arr| allocator.free(arr);
-
-    if (pointer_count > 0) {
-        try generateExported(writer, "arg_pointers[]", "void*", &.{});
-        _ = state.add_symbol("arg_pointers", @ptrCast(@alignCast(pointers.?.ptr)));
-    }
-
     try writer.writeByte('\n');
     try generateTypesFromSymbol(writer, returns, args);
 
@@ -925,20 +898,19 @@ fn compileCallableFunction(returns: DataType, args: []const DataType) !CallableF
                 .args = try allocator.dupe(DataType, args),
             },
         },
-        .pointers = pointers,
+        .pointer_count = pointer_count,
         .references = 0,
-        .hash = null,
+        .hash_key = null,
     };
 }
 
 fn fetchCallableFunction(returns: DataType, args: []const DataType) !*CallableFunction {
     const allocator = Zune.DEFAULT_ALLOCATOR;
-    var hash: [Hash.digest_length]u8 = undefined;
-    hashFunctionSignature(&hash, returns, args);
+    const hash_key = hashFunctionSignature(returns, args);
 
-    if (CACHED_C_COMPILATON.getEntry(&hash)) |entry| {
-        entry.value_ptr.*.ref();
-        return entry.value_ptr.*;
+    if (CACHED_C_COMPILATON.get(hash_key)) |code_ptr| {
+        code_ptr.ref();
+        return code_ptr;
     }
 
     var code = compileCallableFunction(returns, args) catch |err| {
@@ -950,10 +922,7 @@ fn fetchCallableFunction(returns: DataType, args: []const DataType) !*CallableFu
     const code_ptr = try allocator.create(CallableFunction);
     errdefer allocator.destroy(code_ptr);
 
-    const hash_key = try allocator.dupe(u8, &hash);
-    errdefer allocator.free(hash_key);
-
-    code.hash = hash_key;
+    code.hash_key = hash_key;
     code_ptr.* = code;
 
     try CACHED_C_COMPILATON.put(allocator, hash_key, code_ptr);
@@ -1698,7 +1667,7 @@ fn generateTypesFromSymbol(writer: *std.Io.Writer, symbol_returns: DataType, sym
 }
 
 fn generateSourceFromSymbol(writer: *std.Io.Writer, symbol_returns: DataType, symbol_args: []const DataType) !void {
-    try writer.writeAll("void symbol_call(void* L, Fn* fn) {\n  ");
+    try writer.writeAll("void symbol_call(void* L, Fn* fn, void** arg_pointers) {\n  ");
     if (symbol_returns.size > 0) {
         try generateTypeFromSymbol(writer, symbol_returns, 0, false);
         try writer.writeAll(" ret = ");
@@ -2193,10 +2162,9 @@ const FFIFunction = struct {
 
     callable: FFICallable,
 
-    pub const FFICallable = *align(8) const fn (lua_State: *anyopaque, fnPtr: *const anyopaque) callconv(.c) void;
+    pub const FFICallable = *align(8) const fn (lua_State: *anyopaque, fnPtr: *const anyopaque, arg_pointers: [*]?*anyopaque) callconv(.c) void;
 
     pub fn fn_inner(L: *VM.lua.State) !i32 {
-        const allocator = luau.getallocator(L);
         const self = L.touserdata(FFIFunction, VM.lua.upvalueindex(1)) orelse unreachable;
 
         if (self.lib) |lib|
@@ -2209,17 +2177,23 @@ const FFIFunction = struct {
         if (arg_count < self.code.sym.type.args.len)
             return L.Zerrorf("invalid number of arguments (expected {d} args, got {d} args)", .{ self.code.sym.type.args.len, arg_count });
 
-        var arena: ?std.heap.ArenaAllocator = null;
-        defer if (arena) |a| a.deinit();
-
         const returns = self.code.sym.type.returns;
         if (returns.size > 0)
             try L.rawcheckstack(1);
 
-        const pointers = self.code.pointers;
-        if (pointers) |ptrs| {
-            arena = std.heap.ArenaAllocator.init(allocator);
-            const arena_allocator = arena.?.allocator();
+        const pointer_count = self.code.pointer_count;
+        var stack_ptrs: [16]?*anyopaque = undefined;
+        var dyn_ptrs: ?[]?*anyopaque = null;
+        defer if (dyn_ptrs) |ptrs| Zune.DEFAULT_ALLOCATOR.free(ptrs);
+
+        const ptrs: []?*anyopaque = if (pointer_count <= 16)
+            stack_ptrs[0..pointer_count]
+        else blk: {
+            dyn_ptrs = try Zune.DEFAULT_ALLOCATOR.alloc(?*anyopaque, pointer_count);
+            break :blk dyn_ptrs.?;
+        };
+
+        if (pointer_count > 0) {
             var order: usize = 0;
             for (self.code.sym.type.args, 1..) |arg, i| {
                 switch (arg.kind) {
@@ -2237,20 +2211,17 @@ const FFIFunction = struct {
                             },
                             .String => {
                                 const str: [:0]const u8 = L.tostring(idx).?;
-                                const dup = arena_allocator.dupeZ(u8, str) catch return L.Zerrorf("OutOfMemory", .{});
-                                ptrs[order] = @ptrCast(@alignCast(dup.ptr));
+                                ptrs[order] = @ptrCast(@constCast(str.ptr));
                             },
                             .Buffer => {
                                 const buf = L.tobuffer(idx).?;
-                                const dup = arena_allocator.dupe(u8, buf) catch return L.Zerrorf("OutOfMemory", .{});
-                                ptrs[order] = @ptrCast(@alignCast(dup.ptr));
+                                ptrs[order] = @ptrCast(@alignCast(buf.ptr));
                             },
                             .Vector => {
                                 const vec = L.tovector(idx).?;
-                                const dup = arena_allocator.dupe(f32, vec[0..3]) catch return L.Zerrorf("OutOfMemory", .{});
-                                ptrs[order] = @ptrCast(@alignCast(dup.ptr));
+                                ptrs[order] = @ptrCast(@constCast(vec.ptr));
                             },
-                            .Nil => ptrs[order] = @ptrFromInt(0),
+                            .Nil => ptrs[order] = null,
                             .Proto, .UpVal, .Deadkey => unreachable,
                             inline else => |e| return L.Zerrorf("invalid argument type (got {s})", .{comptime VM.lapi.typename(e)}),
                         }
@@ -2266,9 +2237,7 @@ const FFIFunction = struct {
                         const buf = L.tobuffer(idx).?;
                         if (buf.len != arg.size)
                             return L.Zerrorf("invalid buffer size mismatch (expected {d} bytes, got {d} bytes)", .{ arg.size, buf.len });
-                        const mem: []u8 = @alignCast((arena_allocator.rawAlloc(arg.size, .fromByteUnits(arg.alignment), @returnAddress()) orelse return L.Zerrorf("OutOfMemory", .{}))[0..arg.size]);
-                        @memcpy(mem, buf);
-                        ptrs[order] = @ptrCast(@alignCast(mem.ptr));
+                        ptrs[order] = @ptrCast(@alignCast(buf.ptr));
                     },
                     else => {},
                 }
@@ -2278,6 +2247,7 @@ const FFIFunction = struct {
         @call(.never_tail, callable, .{
             @as(*anyopaque, @ptrCast(@alignCast(L))),
             self.ptr,
+            ptrs.ptr,
         });
 
         if (returns.size > 0) {

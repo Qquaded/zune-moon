@@ -62,10 +62,7 @@ fn prebuild(b: *std.Build, step: *std.Build.Step) !void {
     const compile = b.step("prebuild_compile", "Compile static luau");
     const compress = b.step("prebuild_compress", "Compress static files");
 
-    const build_native_target: std.Build.ResolvedTarget = .{
-        .query = try std.Target.Query.parse(.{}),
-        .result = builtin.target,
-    };
+    const build_native_target = b.graph.host;
 
     { // Pre-compile Luau
         const dep_luau = b.dependency("luau", .{ .target = build_native_target, .optimize = .Debug, .Analysis = false });
