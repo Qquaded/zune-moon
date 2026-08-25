@@ -62,12 +62,7 @@ fn prebuild(b: *std.Build, step: *std.Build.Step) !void {
     const compile = b.step("prebuild_compile", "Compile static luau");
     const compress = b.step("prebuild_compress", "Compress static files");
 
-    const build_native_target = b.resolveTargetQuery(.{
-        .cpu_arch = b.graph.host.result.cpu.arch,
-        .os_tag = .linux,
-        .abi = .gnu,
-        .glibc_version = std.SemanticVersion{ .major = 2, .minor = 35, .patch = 0 },
-    });
+    const build_native_target = b.graph.host;
 
     { // Pre-compile Luau
         const dep_luau = b.dependency("luau", .{ .target = build_native_target, .optimize = .Debug, .Analysis = false });
@@ -78,7 +73,7 @@ fn prebuild(b: *std.Build, step: *std.Build.Step) !void {
                 .optimize = .Debug,
                 .root_source_file = b.path("prebuild/bytecode.zig"),
             }),
-            .use_llvm = false,
+            .use_llvm = true,
         });
 
         bytecode_builder.root_module.addImport("luau", dep_luau.module("luau"));
@@ -101,7 +96,7 @@ fn prebuild(b: *std.Build, step: *std.Build.Step) !void {
                 .target = build_native_target,
                 .optimize = .Debug,
             }),
-            .use_llvm = false,
+            .use_llvm = true,
         });
         embedded_compressor.root_module.addImport("lcompress", b.createModule(.{
             .root_source_file = b.path("legacy/compress.zig"),
@@ -117,15 +112,7 @@ fn prebuild(b: *std.Build, step: *std.Build.Step) !void {
 }
 
 pub fn build(b: *std.Build) !void {
-    var target = b.standardTargetOptions(.{});
-    if (target.result.os.tag == .linux and target.result.abi.isGnu() and target.query.glibc_version == null) {
-        target = b.resolveTargetQuery(.{
-            .cpu_arch = target.result.cpu.arch,
-            .os_tag = .linux,
-            .abi = .gnu,
-            .glibc_version = std.SemanticVersion{ .major = 2, .minor = 35, .patch = 0 },
-        });
-    }
+    const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
     const no_bin = b.option(bool, "no-bin", "skip emitting binary") orelse false;

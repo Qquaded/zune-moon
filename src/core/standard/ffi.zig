@@ -2600,23 +2600,15 @@ fn lua_compile(L: *VM.lua.State) !i32 {
 
 pub fn initCacheTable(L: *VM.lua.State) !void {
     try LuaHelper.initTable(L, true);
-    CACHED_FFI_TABLE_REF = try L.ref(-1) orelse -2;
+    try L.rawsetfield(VM.lua.REGISTRYINDEX, "_CACHED_FFI_TABLE");
 }
 
 pub fn getCacheTable(L: *VM.lua.State) void {
-    if (CACHED_FFI_TABLE_REF != -2) {
-        _ = L.rawgeti(VM.lua.REGISTRYINDEX, CACHED_FFI_TABLE_REF);
-    } else {
-        const @"type" = L.rawgetfield(VM.lua.REGISTRYINDEX, "_CACHED_FFI_TABLE");
-        std.debug.assert(@"type" == .Table);
-    }
+    const @"type" = L.rawgetfield(VM.lua.REGISTRYINDEX, "_CACHED_FFI_TABLE");
+    std.debug.assert(@"type" == .Table);
 }
 
 pub fn deinitCacheTable(L: *VM.lua.State) void {
-    if (CACHED_FFI_TABLE_REF != -2) {
-        L.unref(CACHED_FFI_TABLE_REF);
-        CACHED_FFI_TABLE_REF = -2;
-    }
     L.pushnil();
     L.rawsetfield(VM.lua.REGISTRYINDEX, "_CACHED_FFI_TABLE") catch {};
 }
